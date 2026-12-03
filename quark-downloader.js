@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         夸克网盘下载助手
 // @namespace    H1d3rOne
-// @version      1.2.1
+// @version      1.2.2
 // @description  夸克网盘增强下载助手。支持批量下载、直链导出、aria2/IDM/cURL、下载历史、文件过滤、深色模式、快捷键操作。
 // @author       夸克科技
 // @license      MIT
@@ -40,7 +40,7 @@
         FOLDER_LIST_API: "https://drive.quark.cn/1/clouddrive/file/sort?pr=ucpro&fr=pc&uc_param_str=&pdir_fid=",
         UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch",
         DEPTH: 25,
-        VERSION: "1.2.1",
+        VERSION: "1.2.2",
         DEBUG: false, // 调试模式
         HISTORY_MAX: 100,
         FOLDER_MAX_DEPTH: 5, // 文件夹递归最大深度
@@ -126,6 +126,17 @@
             sharePasscodePrompt: '请输入分享提取码',
             shareSelectTip: '请勾选需要下载的分享文件或文件夹',
             sharePreparing: '正在准备分享下载...',
+            shareTransferFailed: (reason, code) => `夸克转存失败。${reason}${code ? `（${code}）` : ''}`,
+            shareTransferSpaceNeeded: size => `网盘剩余空间不足，还需释放约 ${size}`,
+            shareTransferUnknown: '夸克未返回具体原因',
+            shareTransferPaused: '夸克转存已暂停',
+            shareTransferTimeout: '等待夸克转存结果超时',
+            shareTransferErrors: {
+                32003: '网盘剩余空间不足',
+                32004: '单文件大小超限',
+                41014: '转存数量超出限制',
+                41035: '转存数量超出限制'
+            },
             shareCleanupFailed: '下载已发出，但清理失败',
             shareNoFiles: '未获取到分享文件',
             shareSaved: '分享文件已保存',
@@ -220,6 +231,17 @@
             sharePasscodePrompt: 'Enter share passcode',
             shareSelectTip: 'Please select shared files or folders to download',
             sharePreparing: 'Preparing shared download...',
+            shareTransferFailed: (reason, code) => `Quark failed to save the shared files. ${reason}${code ? ` (${code})` : ''}`,
+            shareTransferSpaceNeeded: size => `Free up about ${size} of cloud storage`,
+            shareTransferUnknown: 'Quark returned no specific reason',
+            shareTransferPaused: 'Quark paused the transfer',
+            shareTransferTimeout: 'Timed out waiting for Quark to finish the transfer',
+            shareTransferErrors: {
+                32003: 'Not enough cloud storage space',
+                32004: 'The file exceeds the single-file size limit',
+                41014: 'The number of files exceeds the transfer limit',
+                41035: 'The number of files exceeds the transfer limit'
+            },
             shareCleanupFailed: 'Download started, but cleanup failed',
             shareNoFiles: 'No shared files found',
             shareSaved: 'Shared files saved',
@@ -1278,22 +1300,52 @@
             return options;
         },
 
+        shareTransferError: (response) => {
+            const L = State.getLang();
+            const task = response?.data;
+            const taskFailed = Number(task?.status) === 3;
+            const responseCode = Number(response?.code);
+            const code = responseCode || (taskFailed ? Number(task.fail_code) : 0);
+            const taskMessage = taskFailed ? task.fail_msg || task.message : '';
+            const responseMessage = responseCode ? response?.message || response?.msg : '';
+            const detail = [taskMessage, responseMessage]
+                .find(message => typeof message === 'string' && message.trim());
+            let reason = detail?.trim() || L.shareTransferErrors[code] || L.shareTransferUnknown;
+            if (code === 32003) {
+                const missingCapacity = Number(response?.metadata?.missing_capacity);
+                reason = Number.isFinite(missingCapacity) && missingCapacity > 0
+                    ? L.shareTransferSpaceNeeded(Utils.formatSize(missingCapacity))
+                    : L.shareTransferErrors[code];
+            }
+            return new Error(L.shareTransferFailed(reason, Number.isSafeInteger(code) ? code : 0));
+        },
+
+        fetchShareTransferJson: async (url, options) => {
+            try {
+                return await Utils.fetchJsonInPageContext(url, options);
+            } catch (error) {
+                const response = error?.response;
+                if (!Number(response?.code) && Number(response?.data?.status) !== 3) throw error;
+                throw Object.assign(Utils.shareTransferError(response), { status: error.status });
+            }
+        },
+
         waitForTask: async (taskId, timeout = 60000) => {
             if (!taskId) return true;
+            const L = State.getLang();
             const start = Date.now();
             let retryIndex = 0;
             while (Date.now() - start < timeout) {
                 const params = new URLSearchParams({ task_id: taskId, retry_index: String(retryIndex) });
-                const res = await Utils.fetchJsonInPageContext(`${CONFIG.TASK_API}&${params.toString()}`);
+                const res = await Utils.fetchShareTransferJson(`${CONFIG.TASK_API}&${params.toString()}`);
                 const status = Number(res?.data?.status);
+                if (status === 3 || Number(res?.code)) throw Utils.shareTransferError(res);
                 if (status === 2) return true;
-                if (status === 3) {
-                    throw new Error(res?.data?.message || '任务失败');
-                }
+                if (status === 4) throw new Error(L.shareTransferPaused);
                 retryIndex += 1;
                 await Utils.sleep(1000);
             }
-            throw new Error('任务超时');
+            throw new Error(L.shareTransferTimeout);
         },
 
         getShareDownloadSettleConfig: (transferResult = {}) => {
@@ -1559,7 +1611,7 @@
 
             const groups = Utils.groupShareItemsByPdirFid(items);
             for (const [pdirFid, groupItems] of groups.entries()) {
-                const res = await Utils.fetchJsonInPageContext(CONFIG.SHARE_SAVE_API, {
+                const res = await Utils.fetchShareTransferJson(CONFIG.SHARE_SAVE_API, {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json;charset=UTF-8'
@@ -1576,8 +1628,8 @@
                         scene: 'link'
                     })
                 });
-                if (res?.code !== 0) {
-                    throw new Error(res?.message || '保存分享文件失败');
+                if (res?.code !== 0 || Number(res?.data?.status) === 3) {
+                    throw Utils.shareTransferError(res);
                 }
                 if (res?.data?.task_id) {
                     await Utils.waitForTask(res.data.task_id);
