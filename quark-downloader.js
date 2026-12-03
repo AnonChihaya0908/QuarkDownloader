@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         夸克网盘下载助手
 // @namespace    H1d3rOne
-// @version      1.2.0
+// @version      1.2.1
 // @description  夸克网盘增强下载助手。支持批量下载、直链导出、aria2/IDM/cURL、下载历史、文件过滤、深色模式、快捷键操作。
 // @author       夸克科技
 // @license      MIT
@@ -40,7 +40,7 @@
         FOLDER_LIST_API: "https://drive.quark.cn/1/clouddrive/file/sort?pr=ucpro&fr=pc&uc_param_str=&pdir_fid=",
         UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch",
         DEPTH: 25,
-        VERSION: "1.2.0",
+        VERSION: "1.2.1",
         DEBUG: false, // 调试模式
         HISTORY_MAX: 100,
         FOLDER_MAX_DEPTH: 5, // 文件夹递归最大深度
@@ -52,7 +52,6 @@
         SHARE_SAVE_ROOT_NAME: '来自：分享',
         SHARE_SESSION_PREFIX: '下载-',
         MOTRIX_RPC_URL: "http://127.0.0.1:16800/jsonrpc",
-        MOTRIX_RPC_TOKEN: GM_getValue('quark_motrix_rpc_token', ''),
     };
 
     const ICONS = {
@@ -112,8 +111,14 @@
             sendToAria2: 'aria2 下载',
             sendToCurl: 'cURL 下载',
             sendToMotrix: '发送到 Motrix',
-            motrixLaunched: 'Motrix 已唤起',
+            motrixConnecting: '正在连接 Motrix…',
             motrixBatchSent: 'Motrix 批量任务已发送',
+            motrixNoFiles: '没有可发送到 Motrix 的下载链接',
+            motrixRpcUnavailable: '无法连接 Motrix RPC。请确认 Motrix 已打开，并检查 RPC 地址。',
+            motrixRpcAuthFailed: 'Motrix RPC 鉴权失败。请核对脚本设置中的 RPC 密钥原值。',
+            motrixRpcFailed: 'Motrix RPC 请求失败',
+            motrixRpcInvalidResponse: 'Motrix RPC 返回了无效响应。请检查 RPC 地址。',
+            motrixBatchPartial: (sent, total) => `Motrix 已确认接收 ${sent}/${total} 个任务。`,
             shareKeepDownload: '保存下载',
             shareCleanDownload: '无痕下载',
             shareMode: '下载模式',
@@ -181,7 +186,7 @@
             motrixSettings: 'Motrix 设置',
             motrixRpcUrl: 'RPC 地址',
             motrixRpcToken: 'RPC 密钥',
-            motrixRpcTokenTip: '留空表示无密钥'
+            motrixRpcTokenTip: '填写密钥原值，未设置密钥时留空'
         },
         en: {
             title: 'Quark Downloader',
@@ -200,8 +205,14 @@
             sendToAria2: 'aria2 Download',
             sendToCurl: 'cURL Download',
             sendToMotrix: 'Send to Motrix',
-            motrixLaunched: 'Motrix launched',
+            motrixConnecting: 'Connecting to Motrix…',
             motrixBatchSent: 'Motrix batch tasks sent',
+            motrixNoFiles: 'No download links to send to Motrix',
+            motrixRpcUnavailable: 'Could not connect to Motrix RPC. Check that Motrix is open and the RPC URL is correct.',
+            motrixRpcAuthFailed: 'Motrix RPC authentication failed. Check the RPC secret in the script settings.',
+            motrixRpcFailed: 'Motrix RPC request failed',
+            motrixRpcInvalidResponse: 'Motrix RPC returned an invalid response. Check the RPC URL.',
+            motrixBatchPartial: (sent, total) => `Motrix confirmed ${sent} of ${total} tasks.`,
             shareKeepDownload: 'Keep Download',
             shareCleanDownload: 'Clean Download',
             shareMode: 'Download Mode',
@@ -269,7 +280,7 @@
             motrixSettings: 'Motrix Settings',
             motrixRpcUrl: 'RPC URL',
             motrixRpcToken: 'RPC Token',
-            motrixRpcTokenTip: 'Leave empty for no token'
+            motrixRpcTokenTip: 'Enter the secret as-is, or leave empty if no secret is configured'
         }
     };
 
@@ -280,7 +291,7 @@
         history: GM_getValue('quark_history', []),
         shareDownloadMode: GM_getValue('quark_share_download_mode', 'keep'),
         shareDownloadConcurrency: GM_getValue('quark_share_download_concurrency', 3),
-        motrixRpcUrl: GM_getValue('quark_motrix_rpc_url', 'http://127.0.0.1:16800/jsonrpc'),
+        motrixRpcUrl: GM_getValue('quark_motrix_rpc_url', CONFIG.MOTRIX_RPC_URL),
         motrixRpcToken: GM_getValue('quark_motrix_rpc_token', ''),
         shareSelectedIds: [],
         shareTreeData: [],
@@ -318,7 +329,7 @@
         },
 
         setMotrixRpcUrl(url) {
-            const nextUrl = String(url || '').trim() || 'http://127.0.0.1:16800/jsonrpc';
+            const nextUrl = String(url || '').trim() || CONFIG.MOTRIX_RPC_URL;
             this.motrixRpcUrl = nextUrl;
             GM_setValue('quark_motrix_rpc_url', nextUrl);
         },
@@ -2206,27 +2217,6 @@
             }).join('\n\n');
         },
 
-        generateMotrixUrl: (file) => {
-            if (!file?.download_url) return '';
-
-            const outputPath = file.fullPath || file.file_name || '';
-            const params = new URLSearchParams({
-                uri: file.download_url,
-                out: outputPath,
-                userAgent: CONFIG.UA,
-                cookie: document.cookie || '',
-                silent: 'true'
-            });
-
-            return `mo://new-task?${params.toString()}`;
-        },
-
-        generateMotrixUrls: (files = []) => {
-            return files
-                .map(file => Utils.generateMotrixUrl(file))
-                .filter(Boolean);
-        },
-
         openUrlInPageContext: (url, options = {}) => {
             if (!url) return;
             const { target = '_blank', useLocation = false } = options;
@@ -2255,13 +2245,15 @@
             script.remove();
         },
 
-        motrixRpcRequest: (method, params = []) => {
-            const rpcToken = String(State.motrixRpcToken || CONFIG.MOTRIX_RPC_TOKEN || '').trim();
-            const rpcUrl = String(State.motrixRpcUrl || CONFIG.MOTRIX_RPC_URL || '').trim() || 'http://127.0.0.1:16800/jsonrpc';
-            const rpcParams = rpcToken
-                ? [`token:${rpcToken}`, ...params]
-                : params;
+        motrixRpcRequest: (method, params = [], timeout = 3000) => {
+            const L = State.getLang();
+            const rpcToken = String(State.motrixRpcToken || '').trim();
+            const rpcUrl = String(State.motrixRpcUrl || '').trim() || CONFIG.MOTRIX_RPC_URL;
+            const rpcParams = rpcToken ? [`token:${rpcToken}`, ...params] : params;
             return new Promise((resolve, reject) => {
+                const rejectConnection = () => reject(Object.assign(
+                    new Error(L.motrixRpcUnavailable), { retryable: true }
+                ));
                 GM_xmlhttpRequest({
                     method: 'POST',
                     url: rpcUrl,
@@ -2273,31 +2265,71 @@
                         params: rpcParams
                     }),
                     responseType: 'json',
-                    timeout: 3000,
+                    timeout,
                     onload: res => {
-                        const body = res.response || (typeof res.responseText === 'string' ? JSON.parse(res.responseText || '{}') : {});
-                        if (res.status >= 200 && res.status < 300 && !body.error) {
-                            resolve(body.result);
+                        if (res.status === 0) {
+                            rejectConnection();
                             return;
                         }
-                        reject(new Error(body.error?.message || `Motrix RPC 请求失败 (${res.status})`));
+                        let body;
+                        try {
+                            const response = res.response ?? res.responseText;
+                            body = typeof response === 'string' ? JSON.parse(response) : response;
+                        } catch {
+                            body = null;
+                        }
+                        const rpcError = body?.error;
+                        if (res.status === 401 || res.status === 403 ||
+                            /\b(?:unauthori[sz]ed|authentication failed|invalid token)\b/i.test(rpcError?.message || '')) {
+                            reject(new Error(L.motrixRpcAuthFailed));
+                        } else if (rpcError || res.status < 200 || res.status >= 300) {
+                            reject(new Error(rpcError?.message || `${L.motrixRpcFailed} (HTTP ${res.status})`));
+                        } else if (body?.result == null) {
+                            reject(new Error(L.motrixRpcInvalidResponse));
+                        } else {
+                            resolve(body.result);
+                        }
                     },
-                    onerror: () => reject(new Error('Motrix RPC 未连接')),
-                    ontimeout: () => reject(new Error('Motrix RPC 连接超时'))
+                    onerror: rejectConnection,
+                    ontimeout: rejectConnection,
+                    onabort: () => reject(new Error(L.motrixRpcFailed))
                 });
             });
         },
 
-        checkMotrixRpc: async () => {
-            await Utils.motrixRpcRequest('aria2.getVersion');
-            return true;
+        openMotrixProtocolPrompt: () => {
+            const link = document.createElement('a');
+            link.href = 'motrix://';
+            link.style.display = 'none';
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+        },
+
+        waitForMotrixRpc: async (timeout = 15000) => {
+            const L = State.getLang();
+            const deadline = Date.now() + timeout;
+            while (true) {
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) throw new Error(L.motrixRpcUnavailable);
+                try {
+                    const result = await Utils.motrixRpcRequest('aria2.getVersion', [], Math.min(3000, remaining));
+                    if (typeof result?.version !== 'string' || !result.version) {
+                        throw new Error(L.motrixRpcInvalidResponse);
+                    }
+                    return;
+                } catch (error) {
+                    if (!error.retryable) throw error;
+                }
+                await Utils.sleep(Math.max(0, Math.min(1000, deadline - Date.now())));
+            }
         },
 
         sendFilesToMotrixRpc: async (files = []) => {
-            await Utils.checkMotrixRpc();
-            let sentCount = 0;
-            for (const file of files) {
-                if (!file?.download_url) continue;
+            const L = State.getLang();
+            const downloadableFiles = files.filter(file => file?.download_url);
+            if (!downloadableFiles.length) throw new Error(L.motrixNoFiles);
+            for (const [sentCount, file] of downloadableFiles.entries()) {
                 const outputPath = String(file.fullPath || file.file_name || '').split('/').filter(Boolean).join('/');
                 const header = [
                     `Cookie: ${document.cookie || ''}`,
@@ -2305,54 +2337,18 @@
                     `Referer: ${location.href}`
                 ];
                 const options = {
-                    out: outputPath || file.file_name || '',
+                    ...(outputPath ? { out: outputPath } : {}),
                     'user-agent': CONFIG.UA,
                     header
                 };
-                Object.keys(options).forEach(key => {
-                    if (options[key] === undefined || options[key] === '') delete options[key];
-                });
-                console.log('[夸克网盘下载助手] Motrix RPC 添加任务:', { out: options.out, headers: header.length });
-                await Utils.motrixRpcRequest('aria2.addUri', [[file.download_url], options]);
-                sentCount += 1;
-            }
-            return sentCount;
-        },
-
-        openMotrix: (url) => {
-            if (!url) return;
-            const a = document.createElement('a');
-            a.href = url;
-            a.style.display = 'none';
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-        },
-
-        openMotrixProtocolPrompt: () => {
-            Utils.openMotrix('motrix://');
-        },
-
-        waitForMotrixRpc: async (timeout = 15000) => {
-            const start = Date.now();
-            while (Date.now() - start < timeout) {
                 try {
-                    await Utils.checkMotrixRpc();
-                    return true;
+                    const gid = await Utils.motrixRpcRequest('aria2.addUri', [[file.download_url], options]);
+                    if (typeof gid !== 'string' || !gid) throw new Error(L.motrixRpcInvalidResponse);
                 } catch (error) {
-                    await Utils.sleep(1000);
+                    if (!sentCount) throw error;
+                    throw new Error(`${L.motrixBatchPartial(sentCount, downloadableFiles.length)} ${error.message}`);
                 }
             }
-            throw new Error('Motrix RPC 未连接');
-        },
-
-        sendFilesToMotrix: async (files = []) => {
-            const urls = Utils.generateMotrixUrls(files);
-            for (const url of urls) {
-                Utils.openMotrix(url);
-                await new Promise(resolve => setTimeout(resolve, 150));
-            }
-            return urls.length;
         },
 
         toast: (msg, type = 'success') => {
@@ -4106,8 +4102,7 @@
                 UI.removeModal();
             });
 
-            const getShareItemsFromSelection = (specificItem = null, { expandFolders = true } = {}) => {
-                if (specificItem) return [specificItem];
+            const getShareItemsFromSelection = ({ expandFolders = true } = {}) => {
                 const checkedIds = Array.from(modal.querySelectorAll('.quark-share-check:checked')).map(input => input.getAttribute('data-fid')).filter(Boolean);
                 console.log('[夸克网盘下载助手] 选中的文件ID数量:', checkedIds.length, checkedIds);
                 if (checkedIds.length === 0 && isTreeMode) {
@@ -4209,29 +4204,8 @@
             };
 
             const runMotrixAction = async (files) => {
-                try {
-                    const count = await Utils.sendFilesToMotrixRpc(files);
-                    if (count > 0) {
-                        Utils.toast(`${L.motrixBatchSent}`);
-                    }
-                } catch (error) {
-                    const urls = Utils.generateMotrixUrls(files);
-                    if (urls.length) {
-                        GM_setClipboard(urls.join('\n'));
-                    }
-                    Utils.openMotrixProtocolPrompt();
-                    Utils.toast('正在打开 Motrix，请稍候...', 'info');
-                    try {
-                        await Utils.waitForMotrixRpc();
-                        const count = await Utils.sendFilesToMotrixRpc(files);
-                        if (count > 0) {
-                            Utils.toast(`${L.motrixBatchSent}`);
-                            return;
-                        }
-                    } catch (retryError) {
-                        throw new Error(`${retryError?.message || error?.message || 'Motrix RPC 未连接'}，请确认 Motrix 已打开并启用 RPC；任务链接已复制到剪贴板`);
-                    }
-                }
+                await Utils.sendFilesToMotrixRpc(files);
+                Utils.toast(L.motrixBatchSent);
             };
 
             const ensureSelectedShareFoldersLoaded = async (selectedItems = []) => {
@@ -4306,9 +4280,9 @@
                 }
             };
 
-            const handleShareAction = async (specificItem, action) => {
+            const handleShareAction = async (action, selection) => {
                 try {
-                    const selectedItems = getShareItemsFromSelection(specificItem, { expandFolders: false });
+                    const selectedItems = selection ?? getShareItemsFromSelection({ expandFolders: false });
                     console.log('[夸克网盘下载助手] handleShareAction 选中的项目(含文件夹):', selectedItems.length, selectedItems.map(f => f.file_name));
 
                     const L = State.getLang();
@@ -4451,7 +4425,7 @@
 
             document.getElementById('quark-send-idm')?.addEventListener('click', async () => {
                 if (isShareMode) {
-                    await handleShareAction(null, runIdmAction);
+                    await handleShareAction(runIdmAction);
                     return;
                 }
                 const selectedFiles = isTreeMode ? getShareItemsFromSelection() : data;
@@ -4461,7 +4435,7 @@
 
             document.getElementById('quark-send-aria2')?.addEventListener('click', async () => {
                 if (isShareMode) {
-                    await handleShareAction(null, runAria2Action);
+                    await handleShareAction(runAria2Action);
                     return;
                 }
                 const selectedFiles = isTreeMode ? getShareItemsFromSelection() : data;
@@ -4474,7 +4448,7 @@
 
             document.getElementById('quark-send-curl')?.addEventListener('click', async () => {
                 if (isShareMode) {
-                    await handleShareAction(null, runCurlAction);
+                    await handleShareAction(runCurlAction);
                     return;
                 }
                 const selectedFiles = isTreeMode ? getShareItemsFromSelection() : data;
@@ -4485,18 +4459,31 @@
                 Utils.toast(`cURL ${L.copied}`);
             });
 
-            document.getElementById('quark-send-motrix')?.addEventListener('click', async () => {
-                if (isShareMode) {
-                    await handleShareAction(null, runMotrixAction);
+            const motrixButton = document.getElementById('quark-send-motrix');
+            motrixButton?.addEventListener('click', async () => {
+                const selectedItems = isTreeMode
+                    ? getShareItemsFromSelection({ expandFolders: !isShareMode })
+                    : data;
+                const files = isShareMode ? selectedItems : selectedItems.filter(file => file?.download_url);
+                if (!files.length) {
+                    Utils.toast(isShareMode ? L.shareSelectTip : L.motrixNoFiles, 'error');
                     return;
                 }
-                const selectedFiles = isTreeMode ? getShareItemsFromSelection() : data;
-                console.log('[夸克网盘下载助手] Motrix下载，选择文件数:', selectedFiles.length);
-                const filesToDownload = selectedFiles.filter(f => f.download_url);
-                console.log('[夸克网盘下载助手] Motrix实际下载数:', filesToDownload.length);
-                const count = await Utils.sendFilesToMotrix(filesToDownload);
-                if (count > 0) {
-                    Utils.toast(`${L.motrixBatchSent}`);
+                motrixButton.disabled = true;
+                try {
+                    // 在点击的同步阶段唤起外部应用，保留浏览器的用户激活状态。
+                    Utils.openMotrixProtocolPrompt();
+                    Utils.toast(L.motrixConnecting, 'info');
+                    await Utils.waitForMotrixRpc();
+                    if (isShareMode) {
+                        await handleShareAction(runMotrixAction, files);
+                    } else {
+                        await runMotrixAction(files);
+                    }
+                } catch (error) {
+                    Utils.toast(error?.message || L.motrixRpcFailed, 'error');
+                } finally {
+                    motrixButton.disabled = false;
                 }
             });
 
